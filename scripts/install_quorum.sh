@@ -1,56 +1,69 @@
 #!/bin/bash
-# Quorum Installation Script
+# Quorum Installation Script: builds a pinned, patched GoQuorum from source.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
+# common.sh restricts the umask for secrets; build outputs are not secrets.
+umask 022
 
-QUORUM_REPO="${QUORUM_REPO:-https://github.com/ConsenSys/quorum.git}"
-GOROOT="${GOROOT:-/usr/lib/go}"
-GOPATH="${GOPATH:-$HOME/go}"
+QUORUM_REPO="${QUORUM_REPO:-https://github.com/Consensys/quorum.git}"
+QUORUM_REF="${QUORUM_REF:-v24.4.1}"
+QUORUM_COMMIT="${QUORUM_COMMIT:-8585ac91f198ad53977b5293a9dfdf366779b556}"
+QUORUM_DIR="$REPO_ROOT/quorum"
 
-# Check dependencies
+[[ "$QUORUM_REPO" == https://* ]] || die "QUORUM_REPO must be an https:// URL."
+[[ "$QUORUM_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "QUORUM_REF is not a valid git ref."
+[[ "$QUORUM_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "QUORUM_COMMIT must be a full 40-character commit hash."
+
+# Collect everything missing first so apt runs at most once.
 log_info "Checking dependencies..."
-check_and_install_dependency git
-check_and_install_dependency go golang-go
-check_and_install_dependency make
-
-# Set up Go environment variables
-export GOROOT
-export GOPATH
-export PATH="$GOPATH/bin:$GOROOT/bin:$PATH"
-
-# Clone Quorum repository
-log_info "Cloning Quorum repository into ./quorum ..."
-if [ -d quorum ]; then
-    log_warn "./quorum already exists, skipping clone."
-else
-    git clone "$QUORUM_REPO" quorum
+missing=()
+for spec in git:git go:golang-go make:make gcc:build-essential; do
+    command -v "${spec%%:*}" > /dev/null 2>&1 || missing+=("${spec#*:}")
+done
+if ((${#missing[@]} > 0)); then
+    log_info "Installing: ${missing[*]}"
+    sudo apt-get update
+    sudo apt-get install -y "${missing[@]}"
 fi
-cd quorum
 
-# Compile Quorum
-log_info "Compiling Quorum..."
-make all
+GO_VERSION="$(go env GOVERSION)"
+[[ "$GO_VERSION" =~ ^go1\.([0-9]+) ]] || die "Cannot parse Go version '$GO_VERSION'."
+((BASH_REMATCH[1] >= 25)) || die "Go 1.25 or newer is required (found $GO_VERSION). See https://go.dev/dl/"
 
-# Persist environment variables for future shells
-QUORUM_PATH="$(pwd)/build/bin"
+if [ -d "$QUORUM_DIR" ]; then
+    log_warn "$QUORUM_DIR already exists, skipping clone."
+else
+    log_info "Cloning $QUORUM_REPO ($QUORUM_REF)..."
+    git clone --depth 1 --branch "$QUORUM_REF" "$QUORUM_REPO" "$QUORUM_DIR"
+fi
+cd "$QUORUM_DIR"
+[ "$(git rev-parse HEAD)" = "$QUORUM_COMMIT" ] \
+    || die "$QUORUM_DIR is not at the pinned commit $QUORUM_COMMIT; remove it and retry."
+
+log_info "Applying patched module versions..."
+mapfile -t MODULES < <(tr -d '\r' < "$REPO_ROOT/docker/patched-modules.txt")
+go get "${MODULES[@]}"
+
+log_info "Compiling geth and bootnode..."
+# -checklinkname=0 is required by the old fjl/memsize dependency on newer Go.
+go build -trimpath -ldflags "-s -w -checklinkname=0" -o build/bin/ ./cmd/geth ./cmd/bootnode
+# Leave the checkout clean so a rerun starts from the pinned sources.
+git checkout -q -- go.mod go.sum
+
+QUORUM_PATH="$QUORUM_DIR/build/bin"
+# $PATH must stay literal in the rc file; only the directory is expanded here.
+# shellcheck disable=SC2016
+printf -v PATH_LINE 'export PATH="$PATH":%q' "$QUORUM_PATH"
 for rcfile in ~/.bashrc ~/.zshrc; do
-    if [ -f "$rcfile" ] && ! grep -qF "$QUORUM_PATH" "$rcfile"; then
-        echo "export PATH=\$PATH:$QUORUM_PATH" >> "$rcfile"
+    if [ -f "$rcfile" ] && ! grep -qxF "$PATH_LINE" "$rcfile"; then
+        printf '%s\n' "$PATH_LINE" >> "$rcfile"
     fi
 done
 
-# Apply changes to the current shell
-export PATH="$PATH:$QUORUM_PATH"
-
-# Verify installation
 log_info "Verifying installation..."
-if geth version; then
-    log_info "Quorum installation successful!"
-    log_info "Please run 'source ~/.bashrc' (or restart your terminal) to apply the environment variable changes."
-else
-    log_error "Quorum installation may not have been successful. Please check the error messages above."
-    exit 1
-fi
+"$QUORUM_PATH/geth" version || die "The built geth binary does not run."
+log_info "Quorum installation successful!"
+log_info "Run 'source ~/.bashrc' (or restart your terminal) to pick up the new PATH."
